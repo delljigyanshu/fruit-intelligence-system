@@ -1,5 +1,7 @@
 
 import os
+import requests
+import zipfile
 import glob
 import numpy as np
 import pandas as pd
@@ -22,24 +24,64 @@ st.title("🍎 AI-Based Fruit Intelligence System")
 st.caption("Hybrid EfficientNet-B0 + ResNet50 | DistilBERT | IoT | Moisture")
 
 # --------------------------------------------------
+
+MODEL_DIR = os.path.join(os.path.dirname(__file__), "models")
+
+def ensure_models():
+    os.makedirs(MODEL_DIR, exist_ok=True)
+
+    required = [
+        "efficientnet_regularized.keras",
+        "resnet50_fast.keras",
+        "fast_distilbert.pt",
+        "tokenizer"
+    ]
+
+    if all(os.path.exists(os.path.join(MODEL_DIR, x)) for x in required):
+        return
+
+    url = "https://github.com/delljigyanshu/fruit-intelligence-system/releases/download/v1.0.0/fruit_models.zip"
+    archive = os.path.join(MODEL_DIR, "fruit_models.zip")
+
+    response = requests.get(url, stream=True, timeout=600)
+    response.raise_for_status()
+
+    with open(archive, "wb") as f:
+        for chunk in response.iter_content(chunk_size=1024*1024):
+            if chunk:
+                f.write(chunk)
+
+    with zipfile.ZipFile(archive, "r") as z:
+        z.extractall(MODEL_DIR)
+
+    os.remove(archive)
+
+    missing = [x for x in required
+               if not os.path.exists(os.path.join(MODEL_DIR, x))]
+
+    if missing:
+        raise FileNotFoundError(f"Missing model files: {missing}")
+
 # MODEL LOADING
 # --------------------------------------------------
 
 @st.cache_resource
 def load_image_models():
+    ensure_models()
     efficient = tf.keras.models.load_model(
-        "/content/phase8_regularized/efficientnet_regularized.keras"
+        os.path.join(MODEL_DIR, "efficientnet_regularized.keras")
     )
     resnet = tf.keras.models.load_model(
-        "/content/resnet50_fast.keras"
+        os.path.join(MODEL_DIR, "resnet50_fast.keras")
     )
     return efficient, resnet
 
 @st.cache_resource
 def load_text_model():
+    ensure_models()
 
-    model_path = "/content/phase9_distilbert_fast"
-    tokenizer_path = model_path + "/tokenizer"
+    model_path = MODEL_DIR
+    tokenizer_path = os.path.join(MODEL_DIR, "tokenizer")
 
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
 
@@ -67,7 +109,7 @@ def load_text_model():
     model = FastDistilBERT()
 
     state = torch.load(
-        model_path + "/fast_distilbert.pt",
+        os.path.join(MODEL_DIR, "fast_distilbert.pt"),
         map_location="cpu"
     )
 
