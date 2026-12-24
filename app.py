@@ -1,89 +1,86 @@
-
 import os
-import requests
-import zipfile
 import glob
+import zipfile
+import requests
 import numpy as np
 import pandas as pd
 import streamlit as st
 import tensorflow as tf
 import torch
+import torch.nn as nn
 import matplotlib.pyplot as plt
 
 from PIL import Image
 from transformers import AutoTokenizer, AutoModel
-import torch.nn as nn
 
-st.set_page_config(
-    page_title="Fruit Intelligence System",
-    page_icon="🍎",
-    layout="wide"
-)
-
+st.set_page_config(page_title="Fruit Intelligence System", page_icon="🍎", layout="wide")
 st.title("🍎 AI-Based Fruit Intelligence System")
-st.caption("Hybrid EfficientNet-B0 + ResNet50 | DistilBERT | IoT | Moisture")
+st.caption("EfficientNet-B0 + ResNet50 | DistilBERT | IoT | Moisture")
 
-# --------------------------------------------------
+# ------------------------------------------------------------
+# RELEASE PACKAGES: download once, then reuse local cached files
+# ------------------------------------------------------------
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ASSET_DIR = os.path.join(BASE_DIR, "runtime_assets")
+MODEL_DIR = os.path.join(ASSET_DIR, "models")
+DATA_DIR = os.path.join(ASSET_DIR, "data")
+os.makedirs(MODEL_DIR, exist_ok=True)
+os.makedirs(DATA_DIR, exist_ok=True)
 
-MODEL_DIR = os.path.join(os.path.dirname(__file__), "models")
+RELEASE_BASE = (
+    "https://github.com/delljigyanshu/fruit-intelligence-system/"
+    "releases/download/v1.0.0"
+)
+MODEL_URL = f"{RELEASE_BASE}/fruit_models.zip"
+DATA_URL = f"{RELEASE_BASE}/fruit_data.zip"
 
-def ensure_models():
-    os.makedirs(MODEL_DIR, exist_ok=True)
-
-    required = [
-        "efficientnet_regularized.keras",
-        "resnet50_fast.keras",
-        "fast_distilbert.pt",
-        "tokenizer"
-    ]
-
-    if all(os.path.exists(os.path.join(MODEL_DIR, x)) for x in required):
+def download_file(url, destination):
+    if os.path.exists(destination) and os.path.getsize(destination) > 0:
         return
+    tmp = destination + ".part"
+    with requests.get(url, stream=True, timeout=(30, 900)) as response:
+        response.raise_for_status()
+        with open(tmp, "wb") as f:
+            for chunk in response.iter_content(chunk_size=1024 * 1024):
+                if chunk:
+                    f.write(chunk)
+    os.replace(tmp, destination)
 
-    url = "https://github.com/delljigyanshu/fruit-intelligence-system/releases/download/v1.0.0/fruit_models.zip"
-    archive = os.path.join(MODEL_DIR, "fruit_models.zip")
+def extract_if_needed(zip_path, target_dir, marker_name):
+    marker = os.path.join(target_dir, marker_name)
+    if os.path.exists(marker):
+        return
+    with zipfile.ZipFile(zip_path, "r") as archive:
+        archive.extractall(target_dir)
+    with open(marker, "w", encoding="utf-8") as f:
+        f.write("ok")
 
-    response = requests.get(url, stream=True, timeout=600)
-    response.raise_for_status()
+@st.cache_resource(show_spinner="Downloading model package (first launch only)...")
+def prepare_models():
+    archive = os.path.join(ASSET_DIR, "fruit_models.zip")
+    download_file(MODEL_URL, archive)
+    extract_if_needed(archive, MODEL_DIR, ".models_ready")
 
-    with open(archive, "wb") as f:
-        for chunk in response.iter_content(chunk_size=1024*1024):
-            if chunk:
-                f.write(chunk)
+    def locate(name):
+        matches = glob.glob(os.path.join(MODEL_DIR, "**", name), recursive=True)
+        if not matches:
+            raise FileNotFoundError(f"Model file not found in release: {name}")
+        return matches[0]
 
-    with zipfile.ZipFile(archive, "r") as z:
-        z.extractall(MODEL_DIR)
-
-    os.remove(archive)
-
-    missing = [x for x in required
-               if not os.path.exists(os.path.join(MODEL_DIR, x))]
-
-    if missing:
-        raise FileNotFoundError(f"Missing model files: {missing}")
-
-# MODEL LOADING
-# --------------------------------------------------
-
-@st.cache_resource
-def load_image_models():
-    ensure_models()
-    efficient = tf.keras.models.load_model(
-        os.path.join(MODEL_DIR, "efficientnet_regularized.keras")
-    )
-    resnet = tf.keras.models.load_model(
-        os.path.join(MODEL_DIR, "resnet50_fast.keras")
-    )
-    return efficient, resnet
-
-@st.cache_resource
-def load_text_model():
-    ensure_models()
-
-    model_path = MODEL_DIR
+    efficient_path = locate("efficientnet_regularized.keras")
+    resnet_path = locate("resnet50_fast.keras")
+    bert_path = locate("fast_distilbert.pt")
     tokenizer_path = os.path.join(MODEL_DIR, "tokenizer")
+    if not os.path.isdir(tokenizer_path):
+        matches = glob.glob(os.path.join(MODEL_DIR, "**", "tokenizer"), recursive=True)
+        if not matches:
+            raise FileNotFoundError("DistilBERT tokenizer folder not found.")
+        tokenizer_path = matches[0]
 
-    tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
+    efficient = tf.keras.models.load_model(efficient_path, compile=False)
+    resnet = tf.keras.models.load_model(resnet_path, compile=False)
+
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, local_files_only=True)
 
     class FastDistilBERT(nn.Module):
         def __init__(self):
@@ -91,9 +88,8 @@ def load_text_model():
             self.encoder = AutoModel.from_pretrained(
                 "distilbert-base-uncased"
             )
-            for p in self.encoder.parameters():
-                p.requires_grad = False
-
+            for parameter in self.encoder.parameters():
+                parameter.requires_grad = False
             self.dropout = nn.Dropout(0.2)
             self.classifier = nn.Linear(768, 4)
 
@@ -106,457 +102,289 @@ def load_text_model():
             pooled = output.last_hidden_state[:, 0, :]
             return self.classifier(self.dropout(pooled))
 
-    model = FastDistilBERT()
+    text_model = FastDistilBERT()
+    state = torch.load(bert_path, map_location="cpu")
+    text_model.load_state_dict(state)
+    text_model.eval()
+    return efficient, resnet, tokenizer, text_model
 
-    state = torch.load(
-        os.path.join(MODEL_DIR, "fast_distilbert.pt"),
-        map_location="cpu"
-    )
+@st.cache_data(show_spinner="Downloading dataset package (first launch only)...")
+def prepare_data():
+    archive = os.path.join(ASSET_DIR, "fruit_data.zip")
+    download_file(DATA_URL, archive)
+    extract_if_needed(archive, DATA_DIR, ".data_ready")
+    return DATA_DIR
 
-    model.load_state_dict(state)
-    model.eval()
+# ------------------------------------------------------------
+# FILE DISCOVERY: do not use Colab-only /content paths
+# ------------------------------------------------------------
+def find_file(root, filename):
+    matches = glob.glob(os.path.join(root, "**", filename), recursive=True)
+    return matches[0] if matches else None
 
-    return tokenizer, model
-
-try:
-    efficient, resnet = load_image_models()
-    tokenizer, text_model = load_text_model()
-    MODELS_READY = True
-except Exception as e:
-    MODELS_READY = False
-    st.error(f"Model loading error: {e}")
-
-# --------------------------------------------------
-# CLASS LABELS
-# --------------------------------------------------
-
-IMAGE_CLASSES = [
-    "Apple_Bad",
-    "Apple_Good",
-    "Banana_visible_surface_marks"
-]
-
-TEXT_CLASSES = [
-    "Apple_Bad",
-    "Apple_Good",
-    "Unspecified",
-    "Banana_visible_surface_marks"
-]
-
-# --------------------------------------------------
-# IMAGE PREDICTION
-# --------------------------------------------------
-
-def predict_image(image):
-
-    img = image.convert("RGB").resize((224, 224))
-    arr = np.asarray(img, dtype=np.float32)[None, ...]
-
-    e_pred = efficient.predict(arr, verbose=0)
-
-    r_arr = tf.keras.applications.resnet50.preprocess_input(
-        arr.copy()
-    )
-    r_pred = resnet.predict(r_arr, verbose=0)
-
-    if e_pred.shape[1] != 3 or r_pred.shape[1] != 3:
-        raise ValueError("Image model output must contain 3 classes.")
-
-    hybrid = (e_pred + r_pred) / 2
-
-    return hybrid[0]
-
-# --------------------------------------------------
-# CAPTION RETRIEVAL
-# --------------------------------------------------
+def find_by_tokens(root, required_tokens):
+    candidates = glob.glob(os.path.join(root, "**", "*.csv"), recursive=True)
+    for path in candidates:
+        base = os.path.basename(path).lower()
+        if all(token.lower() in base for token in required_tokens):
+            return path
+    return None
 
 @st.cache_data
-def build_caption_index():
+def load_numeric_csv(path):
+    if not path or not os.path.isfile(path):
+        return pd.DataFrame()
+    df = pd.read_csv(path)
+    df = df.loc[:, ~df.columns.astype(str).str.startswith("Unnamed")]
+    return df.select_dtypes(include=[np.number]).replace([np.inf, -np.inf], np.nan).dropna(axis=1, how="all")
 
-    roots = [
-        "/content/iot_extracted",
-        "/content"
-    ]
-
+@st.cache_data
+def build_caption_index(data_root):
     index = {}
-
-    for root in roots:
-        for path in glob.glob(root + "/**/*.txt", recursive=True):
-
-            if os.path.basename(path).lower() == "readme.txt":
-                continue
-
-            if "source_readme" in path.lower():
-                continue
-
-            if "data_dictionary" in path.lower():
-                continue
-
-            stem = os.path.splitext(os.path.basename(path))[0].lower()
-
-            try:
-                with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                    caption = f.read().strip()
-
-                if caption and stem not in index:
-                    index[stem] = caption
-
-            except:
-                pass
-
+    for path in glob.glob(os.path.join(data_root, "**", "*.txt"), recursive=True):
+        base = os.path.basename(path).lower()
+        if base in {"readme.txt"} or "dictionary" in base or "manifest" in base:
+            continue
+        stem = os.path.splitext(base)[0]
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                caption = f.read().strip()
+            if caption and stem not in index:
+                index[stem] = caption
+        except OSError:
+            continue
     return index
 
-def get_caption(filename):
+# ------------------------------------------------------------
+# IMAGE + TEXT MODELS
+# ------------------------------------------------------------
+IMAGE_CLASSES = ["Apple_Bad", "Apple_Good", "Banana_visible_surface_marks"]
+TEXT_CLASSES = ["Apple_Bad", "Apple_Good", "Unspecified", "Banana_visible_surface_marks"]
 
-    index = build_caption_index()
+def predict_image(image, efficient, resnet):
+    image = image.convert("RGB").resize((224, 224))
+    raw = np.asarray(image, dtype=np.float32)[None, ...]
 
-    stem = os.path.splitext(os.path.basename(filename))[0].lower()
+    e_probs = np.asarray(efficient.predict(raw, verbose=0))[0]
+    resnet_input = tf.keras.applications.resnet50.preprocess_input(raw.copy())
+    r_probs = np.asarray(resnet.predict(resnet_input, verbose=0))[0]
 
-    return index.get(stem)
-
-
-
-@st.cache_resource
-def load_blip():
-    from transformers import BlipProcessor, BlipForConditionalGeneration
-
-    processor = BlipProcessor.from_pretrained(
-        "Salesforce/blip-image-captioning-base"
-    )
-
-    model = BlipForConditionalGeneration.from_pretrained(
-        "Salesforce/blip-image-captioning-base"
-    )
-
-    model.eval()
-    return processor, model
-
-
-def generate_image_caption(image):
-    processor, model = load_blip()
-
-    inputs = processor(
-        images=image.convert("RGB"),
-        return_tensors="pt"
-    )
-
-    with torch.no_grad():
-        output = model.generate(
-            **inputs,
-            max_new_tokens=60,
-            num_beams=3
+    if len(e_probs) != 3 or len(r_probs) != 3:
+        raise ValueError(
+            f"Expected 3 output classes from both image models; "
+            f"received EfficientNet={len(e_probs)}, ResNet50={len(r_probs)}."
         )
+    # Both models must use the same class order for probability averaging.
+    hybrid = (e_probs + r_probs) / 2.0
+    return hybrid / max(float(hybrid.sum()), 1e-8)
 
-    caption = processor.decode(
-        output[0],
-        skip_special_tokens=True
-    )
-
-    return caption
-
-# --------------------------------------------------
-# DISTILBERT TEXT CLASSIFICATION
-# --------------------------------------------------
-
-def predict_text(caption):
-
+def predict_text(caption, tokenizer, text_model):
     encoded = tokenizer(
-        caption,
-        return_tensors="pt",
-        truncation=True,
-        padding=True,
-        max_length=128
+        caption, return_tensors="pt", truncation=True,
+        padding=True, max_length=128
     )
-
     with torch.no_grad():
         logits = text_model(
             input_ids=encoded["input_ids"],
             attention_mask=encoded["attention_mask"]
         )
-
-        probs = torch.softmax(logits, dim=1)[0].numpy()
-
+        probs = torch.softmax(logits, dim=1)[0].cpu().numpy()
     idx = int(np.argmax(probs))
-
     return TEXT_CLASSES[idx], float(probs[idx]) * 100, probs
 
-# --------------------------------------------------
-# IOT DATA
-# --------------------------------------------------
+@st.cache_resource(show_spinner="Loading image-captioning model (only if no dataset caption matches)...")
+def load_blip():
+    from transformers import BlipProcessor, BlipForConditionalGeneration
+    processor = BlipProcessor.from_pretrained("Salesforce/blip-image-captioning-base")
+    model = BlipForConditionalGeneration.from_pretrained("Salesforce/blip-image-captioning-base")
+    model.eval()
+    return processor, model
 
-IOT_FILES = {
-    "VOC": "/content/iot_processed/VOC_x_test_cleaned.csv",
-    "TPHiS": "/content/iot_processed/TPHiS_x_test_cleaned.csv",
-    "Spect": "/content/iot_processed/Spect_x_test_cleaned.csv",
-    "ds_34": "/content/iot_processed/ds_34_x_test_cleaned.csv"
-}
+def generate_caption(image):
+    processor, model = load_blip()
+    inputs = processor(images=image.convert("RGB"), return_tensors="pt")
+    with torch.no_grad():
+        output = model.generate(**inputs, max_new_tokens=55, num_beams=3)
+    return processor.decode(output[0], skip_special_tokens=True)
 
-@st.cache_data
-def read_iot_file(path):
-
-    if not os.path.exists(path):
-        return pd.DataFrame()
-
-    df = pd.read_csv(path)
-
-    df = df.loc[:, ~df.columns.str.startswith("Unnamed")]
-
-    return df.select_dtypes(include=[np.number])
-
-def show_sensor(name, path):
-
-    df = read_iot_file(path)
-
+# ------------------------------------------------------------
+# SENSOR + MOISTURE REPORTING
+# ------------------------------------------------------------
+def sensor_section(data_root, sensor_name, filename_tokens):
+    path = find_by_tokens(data_root, filename_tokens)
+    if not path:
+        st.warning(f"{sensor_name} CSV was not found in the published dataset package.")
+        return
+    df = load_numeric_csv(path)
     if df.empty:
-        st.warning(f"{name} dataset not available.")
+        st.warning(f"{sensor_name} file exists, but it contains no numeric columns.")
         return
 
-    st.markdown(f"#### {name} Sensor Dataset")
-
     st.caption(
-        f"{len(df):,} records | {len(df.columns)} numerical features"
+        f"Dataset: {os.path.basename(path)} | {len(df):,} records | "
+        f"{len(df.columns)} numerical features. These records are not paired "
+        "with the uploaded fruit image."
     )
-
-    stats = df.describe().T
-
-    stats = stats.rename(columns={
-        "mean": "Mean",
-        "std": "Std Dev",
-        "min": "Minimum",
-        "max": "Maximum"
+    stats = df.describe().T.rename(columns={
+        "mean": "Mean", "std": "Std Dev", "min": "Minimum", "max": "Maximum"
     })
+    cols = [c for c in ["Mean", "Std Dev", "Minimum", "Maximum"] if c in stats.columns]
+    st.dataframe(stats[cols].round(3), use_container_width=True)
 
-    display_cols = [
-        c for c in ["Mean", "Std Dev", "Minimum", "Maximum"]
-        if c in stats.columns
-    ]
-
-    st.dataframe(
-        stats[display_cols].round(3),
-        use_container_width=True
-    )
-
-    selected = st.selectbox(
-        f"Select {name} sensor feature",
+    feature = st.selectbox(
+        f"{sensor_name}: select feature",
         df.columns.tolist(),
-        key="feature_" + name
+        key=f"sensor_feature_{sensor_name}"
     )
-
-    fig, ax = plt.subplots(figsize=(9, 3))
-
-    ax.plot(df[selected].head(100).values)
-    ax.set_title(f"{name} - {selected}")
+    fig, ax = plt.subplots(figsize=(9, 2.8))
+    ax.plot(df[feature].head(150).to_numpy())
+    ax.set_title(f"{sensor_name} — {feature}")
     ax.set_xlabel("Record")
     ax.set_ylabel("Recorded value")
     ax.grid(alpha=0.25)
-
     st.pyplot(fig)
     plt.close(fig)
 
-# --------------------------------------------------
-# MOISTURE DATA
-# --------------------------------------------------
-
-@st.cache_data
-def load_moisture():
-
-    files = [
-        "/content/moisture_processed/apple_moisture_cleaned.csv",
-        "/content/moisture_processed/banana_moisture_cleaned.csv"
+def moisture_section(data_root, predicted_label):
+    candidates = glob.glob(os.path.join(data_root, "**", "*.csv"), recursive=True)
+    moisture_paths = [
+        p for p in candidates
+        if "moisture" in os.path.basename(p).lower()
+        and ("cleaned" in os.path.basename(p).lower() or "processed" in os.path.basename(p).lower())
     ]
-
     frames = []
+    for path in moisture_paths:
+        try:
+            df = pd.read_csv(path)
+            if {"fruit_type", "moisture_content_percent"}.issubset(df.columns):
+                frames.append(df)
+        except Exception:
+            pass
 
-    for path in files:
-        if os.path.exists(path):
-            frames.append(pd.read_csv(path))
+    if not frames:
+        st.warning("Moisture CSV files were not found in the published dataset package.")
+        return
 
-    if frames:
-        return pd.concat(frames, ignore_index=True)
+    moisture = pd.concat(frames, ignore_index=True).drop_duplicates()
+    fruit = "Apple" if predicted_label.startswith("Apple") else "Banana"
+    selected = moisture[
+        moisture["fruit_type"].astype(str).str.strip().str.lower() == fruit.lower()
+    ]
+    if selected.empty:
+        st.warning(f"No moisture rows found for {fruit}.")
+        return
 
-    return pd.DataFrame()
+    values = pd.to_numeric(selected["moisture_content_percent"], errors="coerce").dropna()
+    if values.empty:
+        st.warning("Moisture column has no valid numeric values.")
+        return
 
-# --------------------------------------------------
-# USER INTERFACE
-# --------------------------------------------------
+    st.metric(f"{fruit} dataset mean moisture", f"{values.mean():.2f}%")
+    st.caption(
+        "Dataset-level statistics only. This is not a measurement or prediction "
+        "of moisture in the uploaded fruit."
+    )
+    st.dataframe(selected.head(15), use_container_width=True)
 
+# ------------------------------------------------------------
+# MAIN UI
+# ------------------------------------------------------------
 st.divider()
-
-st.subheader("📤 Upload Fruit Image")
-
 uploaded = st.file_uploader(
     "Upload an Apple or Banana image",
     type=["jpg", "jpeg", "png", "webp"]
 )
 
 if uploaded:
-
     image = Image.open(uploaded).convert("RGB")
-
-    st.image(
-        image,
-        caption="Uploaded Fruit",
-        width=300
-    )
+    st.image(image, caption="Uploaded fruit image", width=300)
 
     if st.button("🔍 Analyze Fruit", type="primary"):
+        try:
+            with st.spinner("Preparing models and dataset..."):
+                efficient, resnet, tokenizer, text_model = prepare_models()
+                data_root = prepare_data()
 
-        if not MODELS_READY:
-            st.error("Models could not be loaded.")
-            st.stop()
-
-        with st.spinner("Analyzing image and text..."):
-
-            try:
-                image_probs = predict_image(image)
-
+            with st.spinner("Analyzing image and caption..."):
+                image_probs = predict_image(image, efficient, resnet)
                 image_idx = int(np.argmax(image_probs))
                 image_label = IMAGE_CLASSES[image_idx]
                 image_conf = float(image_probs[image_idx]) * 100
 
-                caption = get_caption(uploaded.name)
-                caption_source = "Dataset Caption"
+                caption_index = build_caption_index(data_root)
+                stem = os.path.splitext(os.path.basename(uploaded.name))[0].lower()
+                caption = caption_index.get(stem)
+                caption_source = "Exact filename match from dataset" if caption else ""
 
                 if not caption:
-                    caption = generate_image_caption(image)
-                    caption_source = "AI-Generated Image Caption"
+                    caption = generate_caption(image)
+                    caption_source = "Generated visual caption (no exact dataset filename match)"
 
-                text_result = predict_text(caption)
+                text_label, text_conf, text_probs = predict_text(
+                    caption, tokenizer, text_model
+                )
 
-                st.session_state["analysis"] = {
+                st.session_state["fruit_analysis"] = {
+                    "image": image,
                     "image_label": image_label,
                     "image_conf": image_conf,
                     "image_probs": image_probs,
                     "caption": caption,
                     "caption_source": caption_source,
-                    "text_result": text_result,
-                    "filename": uploaded.name,
-                    "image": image
+                    "text_label": text_label,
+                    "text_conf": text_conf,
+                    "text_probs": text_probs,
                 }
+        except Exception as exc:
+            st.error(f"Analysis failed: {type(exc).__name__}: {exc}")
 
-            except Exception as e:
-                st.error(f"Analysis error: {e}")
-
-# --------------------------------------------------
-# DISPLAY RESULTS
-# --------------------------------------------------
-
-if "analysis" in st.session_state:
-
-    result = st.session_state["analysis"]
-
+if "fruit_analysis" in st.session_state:
+    result = st.session_state["fruit_analysis"]
     st.divider()
     st.header("📊 Multimodal Analysis Results")
 
-    # 1. IMAGE
     st.subheader("1. 🖼️ Image Analysis")
-
-    c1, c2 = st.columns([1, 2])
-
-    with c1:
+    left, right = st.columns([1, 2])
+    with left:
         st.image(result["image"], width=250)
-
-    with c2:
-        st.success("Prediction: " + result["image_label"])
-
-        st.metric(
-            "Hybrid Model Confidence",
-            f"{result['image_conf']:.2f}%"
-        )
-
-        for label, value in zip(
-            IMAGE_CLASSES,
-            result["image_probs"]
-        ):
-            st.write(f"{label}: {value*100:.2f}%")
+    with right:
+        st.success(f"Hybrid prediction: {result['image_label']}")
+        st.metric("EfficientNet-B0 + ResNet50 confidence", f"{result['image_conf']:.2f}%")
+        for label, probability in zip(IMAGE_CLASSES, result["image_probs"]):
+            st.write(f"{label}: {probability * 100:.2f}%")
 
     st.divider()
-
-    # 2. TEXT
     st.subheader("2. 📝 Text Caption Analysis")
-
-    st.success(
-        f"Caption Source: {result['caption_source']}"
-    )
-
-    st.info(result["caption"])
-
-    if result["text_result"]:
-        label, confidence, probs = result["text_result"]
-
-        st.success(f"DistilBERT Prediction: {label}")
-
-        st.metric(
-            "Text Classification Confidence",
-            f"{confidence:.2f}%"
-        )
-
-        for name, value in zip(TEXT_CLASSES, probs):
-            st.write(f"{name}: {value*100:.2f}%")
+    st.success(f"Caption source: {result['caption_source']}")
+    st.write(result["caption"])
+    st.success(f"DistilBERT prediction: {result['text_label']}")
+    st.metric("Text classification confidence", f"{result['text_conf']:.2f}%")
+    for label, probability in zip(TEXT_CLASSES, result["text_probs"]):
+        st.write(f"{label}: {probability * 100:.2f}%")
 
     st.divider()
-
-    # 3. IOT
     st.subheader("3. 📡 IoT Sensor Analysis")
-
     st.info(
-        "The following are actual dataset sensor records. "
-        "They are not individually paired with the uploaded image."
+        "The following are real dataset-level sensor records. They are not "
+        "individually paired with the uploaded image."
     )
-
-    for name, path in IOT_FILES.items():
-
-        with st.expander(f"📊 {name} Sensor Analysis", expanded=False):
-            show_sensor(name, path)
+    data_root = prepare_data()
+    sensor_specs = {
+        "VOC": ["voc", "x", "test", "cleaned"],
+        "TPHiS": ["tphis", "x", "test", "cleaned"],
+        "Spect": ["spect", "x", "test", "cleaned"],
+        "ds_34": ["ds_34", "x", "test", "cleaned"],
+    }
+    for sensor_name, tokens in sensor_specs.items():
+        with st.expander(f"📊 {sensor_name} Sensor Analysis", expanded=False):
+            sensor_section(data_root, sensor_name, tokens)
 
     st.divider()
-
-    # 4. MOISTURE
     st.subheader("4. 💧 Moisture Analysis")
-
-    moisture = load_moisture()
-
-    if not moisture.empty:
-
-        fruit = (
-            "Apple" if "Apple" in result["image_label"]
-            else "Banana"
-        )
-
-        selected = moisture[
-            moisture["fruit_type"].astype(str).str.lower()
-            == fruit.lower()
-        ]
-
-        if not selected.empty:
-
-            mean_value = selected[
-                "moisture_content_percent"
-            ].mean()
-
-            st.metric(
-                f"{fruit} Dataset Mean Moisture",
-                f"{mean_value:.2f}%"
-            )
-
-            st.caption(
-                "Dataset-level mean, not a measurement of the uploaded fruit."
-            )
-
-            st.dataframe(
-                selected.head(15),
-                use_container_width=True
-            )
-
-        else:
-            st.warning("Matching moisture records unavailable.")
-
-    else:
-        st.warning("Moisture data unavailable.")
+    moisture_section(data_root, result["image_label"])
 
 st.divider()
-
 st.caption(
-    "Fruit Intelligence System | EfficientNet-B0 + ResNet50 + "
-    "DistilBERT + IoT + MLP Moisture"
+    "Fruit Intelligence System | EfficientNet-B0 + ResNet50 + DistilBERT + "
+    "dataset-level IoT and moisture analysis"
 )
